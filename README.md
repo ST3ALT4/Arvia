@@ -77,4 +77,4 @@ python manage.py daily_briefs        # Generate daily research briefs
 ## Repository Layout
 
 - `arvia_files/` — Main Django application, ML pipeline (`forecasting/`), market data (`market/`), research & fusion (`research/`), Hana avatar (`anchor/`), templates, and static assets.
-- `Arvia_models/` — Pre-trained model archives and extracted model directories
+- `Arvia_models/` — Pre-trained model archives and extracted model directories.
