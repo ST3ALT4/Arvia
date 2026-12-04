@@ -21,9 +21,14 @@ log = logging.getLogger("arvia.forecasting")
 
 GBDT_MODELS = ["LightGBM", "XGBoost"]
 DL_MODELS = ["LSTM", "GRU", "LSTM_GRU", "BiLSTM_Attention", "CNN_BiLSTM_Attention",
-             "Transformer_TCN", "TFT"]
+             "Transformer_TCN", "TFT", "GCN_LSTM"]
 ALL_MODELS = DL_MODELS + GBDT_MODELS
 ENSEMBLE_MEMBERS = GBDT_MODELS
+ENSEMBLE_MEMBERS_BY_HORIZON = {
+    5: ["LightGBM", "XGBoost"],
+    20: ["LightGBM", "XGBoost"],
+    60: ["TFT", "GRU", "LightGBM", "XGBoost"],
+}
 HEADS = ("trend", "price", "vol", "price_pred")
 HIGH_CONF_COVERAGE = 0.25
 
@@ -147,15 +152,16 @@ def _masked_loss(out, yb):
 def _predict_dl(model, store, ends, bs=4096):
     import torch
 
+    device = next(model.parameters()).device
     model.eval()
     res = {h: [] for h in HEADS}
     with torch.no_grad():
         for i in range(0, len(ends), bs):
-            xb = torch.from_numpy(store.batch(ends[i:i + bs]))
+            xb = torch.from_numpy(store.batch(ends[i:i + bs])).to(device)
             o = model(xb)
             for h in HEADS:
                 v = o[h]
-                res[h].append((torch.sigmoid(v) if h == "trend" else v).numpy())
+                res[h].append((torch.sigmoid(v) if h == "trend" else v).cpu().numpy())
     return {h: np.concatenate(v) if v else np.zeros((0, len(HORIZONS))) for h, v in res.items()}
 
 
@@ -167,7 +173,8 @@ def train_dl(name, store: SequenceStore, Y: np.ndarray, seg: dict, hidden=32, ep
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    model = DL_MODEL_MAP[name](input_dim=store.X.shape[1], hidden_dim=hidden)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = DL_MODEL_MAP[name](input_dim=store.X.shape[1], hidden_dim=hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=0.5, patience=1)
     tr_ends = seg["train"][::train_stride]
@@ -180,15 +187,15 @@ def train_dl(name, store: SequenceStore, Y: np.ndarray, seg: dict, hidden=32, ep
         t0, tot, nb = time.time(), 0.0, 0
         for i in range(0, len(perm), batch):
             e = perm[i:i + batch]
-            xb = torch.from_numpy(store.batch(e))
+            xb = torch.from_numpy(store.batch(e)).to(device)
             xb = xb + 0.05 * torch.randn_like(xb)
-            yb = torch.from_numpy(Y[e])
+            yb = torch.from_numpy(Y[e]).to(device)
             loss = _masked_loss(model(xb), yb)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            tot += float(loss)
+            tot += float(loss.detach())
             nb += 1
         msg = f"{name} ep{ep} train={tot / max(nb, 1):.4f}"
         if fixed_epochs is None and va_ends is not None:
@@ -220,7 +227,7 @@ def train_dl(name, store: SequenceStore, Y: np.ndarray, seg: dict, hidden=32, ep
         model.load_state_dict(best_state)
     else:
         best_ep = n_ep
-    return model, best_ep
+    return model.cpu(), best_ep
 
 
 def fit_recalibration(vals_v, yv):
@@ -484,8 +491,9 @@ def run_training(panel: pd.DataFrame, out_dir: Path, models=None, refit=True, dl
             thresholds.setdefault(name, {})[str(h)] = thr
             okv = ~np.isnan(yv["trend"]) & ~np.isnan(vals_v["trend"])
             val_auc = roc_auc_score(yv["trend"][okv], vals_v["trend"][okv])
-            if name in ENSEMBLE_MEMBERS:
-                weights.setdefault(str(h), {})[name] = float(max(val_auc - 0.5, 0.0))
+            allowed = ENSEMBLE_MEMBERS_BY_HORIZON.get(h, ENSEMBLE_MEMBERS)
+            if name in allowed:
+                weights.setdefault(str(h), {})[name] = float(max(val_auc - 0.51, 0.0) ** 2)
             pt_cal = apply_calibrator(cal, vals_t["trend"])
             per_model_val_p[name] = pv_cal
             per_model_test[name] = {**vals_t, "trend_cal": pt_cal}
@@ -503,9 +511,12 @@ def run_training(panel: pd.DataFrame, out_dir: Path, models=None, refit=True, dl
             metrics.setdefault(name, {})[str(h)] = m
 
         raw = weights.get(str(h)) or {n: 1.0 for n in per_model_val_p}
-        n = len(raw)
         tot = sum(raw.values())
-        w = {k: 0.5 / n + (0.5 * v / tot if tot > 0 else 0.5 / n) for k, v in raw.items()}
+        if tot > 0:
+            w = {k: v / tot for k, v in raw.items() if v > 0}
+        else:
+            best_m = max(per_model_val_p, key=lambda m_name: metrics[m_name][str(h)]["val_auc"])
+            w = {best_m: 1.0}
         weights[str(h)] = w
         ens_v = sum(w[n] * np.nan_to_num(per_model_val_p[n], nan=0.5) for n in w)
         cal = fit_calibrator(ens_v, yv["trend"])

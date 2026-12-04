@@ -282,6 +282,30 @@ class TreeMultiOutput:
         return None
 
 
+class MultiOutputGCNLSTM(nn.Module):
+    """Feature-graph convolutional layer followed by a 2-layer LSTM."""
+
+    def __init__(self, input_dim, hidden_dim=64, num_layers=2, dropout=0.3, n_out=3):
+        super().__init__()
+        self.adj_logits = nn.Parameter(torch.eye(input_dim) * 2.0)
+        self.gcn_proj = nn.Linear(input_dim, input_dim)
+        self.gcn_norm = nn.LayerNorm(input_dim)
+        self.lstm = nn.LSTM(
+            input_dim, hidden_dim, num_layers=num_layers,
+            batch_first=True, dropout=dropout if num_layers > 1 else 0.0,
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.heads = MultiOutputHead(hidden_dim, n_out=n_out)
+
+    def forward(self, x):
+        adj = torch.softmax(self.adj_logits, dim=-1)
+        g = torch.matmul(x, adj)
+        x = self.gcn_norm(x + F.gelu(self.gcn_proj(g)))
+        _, (h_n, _) = self.lstm(x)
+        enc = self.dropout(h_n[-1])
+        return self.heads(enc)
+
+
 DL_MODEL_MAP = {
     "LSTM": MultiOutputLSTM,
     "GRU": MultiOutputGRU,
@@ -290,4 +314,5 @@ DL_MODEL_MAP = {
     "CNN_BiLSTM_Attention": MultiOutputCNNBiLSTMAttention,
     "Transformer_TCN": MultiOutputTransformerTCN,
     "TFT": MultiOutputTFT,
+    "GCN_LSTM": MultiOutputGCNLSTM,
 }

@@ -34,6 +34,21 @@ _locks: dict[str, threading.Lock] = {}
 _mem: dict[str, tuple[float, pd.DataFrame]] = {}
 _session = requests.Session()
 _session.headers.update({"User-Agent": "ARVIA-research/1.0"})
+_EOD2_STATE = {"ok": None, "checked": 0.0, "fail_streak": 0}
+_REQ_LOCK = threading.Lock()
+_LAST_REQ = {"eod2": 0.0, "yf": 0.0}
+
+
+def _offline_mode() -> bool:
+    return os.environ.get("ARVIA_OFFLINE", "0") == "1"
+
+
+def _throttle(kind: str, min_interval: float):
+    with _REQ_LOCK:
+        wait = min_interval - (time.time() - _LAST_REQ[kind])
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_REQ[kind] = time.time()
 
 
 class DataUnavailable(Exception):
@@ -100,11 +115,18 @@ def get_history(symbol: str, refresh: bool = False, allow_stale: bool = True) ->
         df = None
         if path.exists() and (fresh and not refresh):
             df = pd.read_csv(path, index_col=0, parse_dates=True)
+        elif path.exists() and allow_stale and (_offline_mode() or (_EOD2_STATE["ok"] is False and now - _EOD2_STATE["checked"] < 1800)):
+            df = pd.read_csv(path, index_col=0, parse_dates=True)
         else:
             try:
+                _throttle("eod2", 0.05)
                 df = _download_eod2(sym)
+                _EOD2_STATE.update(ok=True, checked=time.time(), fail_streak=0)
                 df.to_csv(path)
             except Exception as exc:
+                _EOD2_STATE["fail_streak"] += 1
+                if _EOD2_STATE["fail_streak"] >= 2:
+                    _EOD2_STATE.update(ok=False, checked=time.time())
                 if path.exists() and allow_stale:
                     log.warning("Using stale cache for %s (%s)", sym, exc)
                     df = pd.read_csv(path, index_col=0, parse_dates=True)
@@ -118,10 +140,12 @@ def get_history(symbol: str, refresh: bool = False, allow_stale: bool = True) ->
         return df
 
 
-_YF_STATE = {"ok": None, "checked": 0.0}
+_YF_STATE = {"ok": None, "checked": 0.0, "fail_streak": 0}
 
 
 def _maybe_append_live_bar(sym: str, df: pd.DataFrame) -> pd.DataFrame:
+    if _offline_mode():
+        return df
     try:
         from django.conf import settings
 
@@ -136,10 +160,14 @@ def _maybe_append_live_bar(sym: str, df: pd.DataFrame) -> pd.DataFrame:
     try:
         import yfinance as yf
 
+        _throttle("yf", 0.15)
         hist = yf.Ticker(f"{sym}.NS").history(period="5d", interval="1d", auto_adjust=False)
-        _YF_STATE.update(ok=True, checked=time.time())
         if hist is None or hist.empty:
+            _YF_STATE["fail_streak"] += 1
+            if _YF_STATE["fail_streak"] >= 2:
+                _YF_STATE.update(ok=False, checked=time.time())
             return df
+        _YF_STATE.update(ok=True, checked=time.time(), fail_streak=0)
         hist.index = pd.to_datetime(hist.index).tz_localize(None).normalize()
         newer = hist[hist.index > df.index.max()]
         if newer.empty:

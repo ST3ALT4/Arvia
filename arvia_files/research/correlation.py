@@ -40,13 +40,26 @@ def _hrp(cov: pd.DataFrame, order: list[str]) -> dict:
     return {k: round(float(v), 4) for k, v in (w / w.sum()).items()}
 
 
-def correlation_map(symbols=None, window: int = 120, include_indices=True) -> dict:
+def _blend_gcn_corr(corr: pd.DataFrame, syms: list[str], weight: float = 0.3) -> pd.DataFrame:
+    from .gcn_corr import load_gcn_corr
+
+    gcn = load_gcn_corr()
+    if gcn is None:
+        return corr
+    g_syms, g_mat = gcn
+    g_df = pd.DataFrame(g_mat, index=g_syms, columns=g_syms).reindex(index=syms, columns=syms)
+    return corr.where(g_df.isna(), (1.0 - weight) * corr + weight * g_df)
+
+
+def correlation_map(symbols=None, window: int = 120, include_indices=True, use_gcn: bool = True) -> dict:
     symbols = list(dict.fromkeys(symbols or PILOT_UNIVERSE))
     rets = _returns(symbols, window)
     syms = list(rets.columns)
     if len(syms) < 2:
         return {"symbols": syms, "matrix": [], "order": syms}
     corr = rets.corr()
+    if use_gcn:
+        corr = _blend_gcn_corr(corr, syms)
     dist = np.sqrt(np.clip((1 - corr.values) / 2, 0, 1))
     np.fill_diagonal(dist, 0)
     link = linkage(squareform(dist, checks=False), method="single")
@@ -68,7 +81,8 @@ def correlation_map(symbols=None, window: int = 120, include_indices=True) -> di
     avg_stress = float(stress.loc[syms, syms].values[iu].mean()) if stress is not None else None
     avg_calm = float(calm.loc[syms, syms].values[iu].mean())
 
-    cov = rets.cov() * 252
+    std = (rets.std() * np.sqrt(252)).reindex(syms).values
+    cov = pd.DataFrame(std[:, None] * corr.loc[syms, syms].values * std[None, :], index=syms, columns=syms)
     hrp = _hrp(cov, order)
     vol = (rets.std() * np.sqrt(252)).round(4).to_dict()
     ivp = (1 / rets.var())
@@ -101,12 +115,17 @@ def correlation_map(symbols=None, window: int = 120, include_indices=True) -> di
     }
 
 
-def peers(symbol: str, universe=None, window: int = 120) -> dict:
+def peers(symbol: str, universe=None, window: int = 120, use_gcn: bool = True) -> dict:
     universe = list(dict.fromkeys((universe or PILOT_UNIVERSE) + [symbol]))
     rets = _returns(universe + ["NIFTY50"], window)
     if symbol not in rets:
         return {}
-    c = rets.corr()[symbol].drop([symbol, "NIFTY50"], errors="ignore").dropna().sort_values()
+    corr_df = rets.corr()
+    if use_gcn:
+        stock_syms = [s for s in corr_df.columns if s != "NIFTY50"]
+        blended = _blend_gcn_corr(corr_df.loc[stock_syms, stock_syms], stock_syms)
+        corr_df.loc[stock_syms, stock_syms] = blended
+    c = corr_df[symbol].drop([symbol, "NIFTY50"], errors="ignore").dropna().sort_values()
     m = rets["NIFTY50"]
     beta = float(rets[symbol].cov(m) / m.var())
     long = _returns([symbol, "NIFTY50"], 750, drop=False).dropna()

@@ -78,7 +78,7 @@ def lexicon_score(text: str) -> dict:
 
 @lru_cache(maxsize=1)
 def _finbert():
-    if os.environ.get("ARVIA_FINBERT", "0") != "1":
+    if os.environ.get("ARVIA_FINBERT", "1") != "1":
         return None
     try:
         from transformers import pipeline

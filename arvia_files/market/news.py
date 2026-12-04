@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
 import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
@@ -15,6 +17,8 @@ from .universe import company_name, normalise_symbol
 
 log = logging.getLogger("arvia.market")
 RSS = "https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+_NEWS_LOCK = threading.Lock()
+_LAST_NEWS_TS = 0.0
 
 
 def _query_for(symbol: str) -> str:
@@ -29,9 +33,15 @@ def fetch_headlines(symbol: str, limit: int = 12) -> dict:
     hit = cache.get(key)
     if hit is not None:
         return hit
-    if not getattr(settings, "ARVIA_NEWS_ENABLED", True):
+    if os.environ.get("ARVIA_OFFLINE", "0") == "1" or not getattr(settings, "ARVIA_NEWS_ENABLED", True):
         return {"status": "disabled", "items": [], "aggregate": sentiment.aggregate([])}
     try:
+        global _LAST_NEWS_TS
+        with _NEWS_LOCK:
+            wait = 0.25 - (time.time() - _LAST_NEWS_TS)
+            if wait > 0:
+                time.sleep(wait)
+            _LAST_NEWS_TS = time.time()
         r = requests.get(RSS.format(q=quote_plus(_query_for(sym))), timeout=8,
                          headers={"User-Agent": "Mozilla/5.0 ARVIA-research"})
         r.raise_for_status()

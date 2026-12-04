@@ -87,13 +87,15 @@ def compute_fused_signal(
     sent_count: int,
     med_ens: float,
     med_dl: float,
+    peer_rel: float = 0.0,
 ) -> dict:
-    """Combine relative forecast, market/sector trend, and news sentiment into a 0-100 fused score."""
+    """Combine relative forecast, market/sector/GCN-peer trend, and news sentiment into a 0-100 fused score."""
     forecast_pts = round(float(np.clip((p_model - med_ens) * 260.0 + (dl_mean - med_dl) * 60.0, -24.0, 24.0)), 1)
     trend_pts = round(float(np.clip(rel20 * 1.8 + sec_rel * 1.2, -18.0, 18.0)), 1)
+    gcn_peer_pts = round(float(np.clip(float(peer_rel or 0.0) * 0.6, -6.0, 6.0)), 1)
     s_weight = min(1.0, max(0, int(sent_count or 0)) / 5.0)
     news_pts = round(float(np.clip(float(sent_score or 0.0) * s_weight * 14.0, -14.0, 14.0)), 1)
-    gauge_pct = int(round(np.clip(50.0 + forecast_pts + trend_pts + news_pts, 8.0, 92.0)))
+    gauge_pct = int(round(np.clip(50.0 + forecast_pts + trend_pts + gcn_peer_pts + news_pts, 8.0, 92.0)))
     tier, label = _signal_tier(gauge_pct / 100.0)
     return {
         "gauge_pct": gauge_pct,
@@ -102,6 +104,7 @@ def compute_fused_signal(
         "components": {
             "forecast_pts": forecast_pts,
             "trend_pts": trend_pts,
+            "gcn_peer_pts": gcn_peer_pts,
             "news_pts": news_pts,
         },
     }
@@ -200,6 +203,20 @@ def build_brief(symbol: str, horizon: int = 20, include_news: bool = True) -> di
     p_fused = float(np.clip(p_model + shift, 0.02, 0.98))
 
     pr = correlation.peers(sym)
+    last_rows = panel_row.groupby("Ticker").tail(1).set_index("Ticker") if panel_row is not None and not panel_row.empty else None
+    peer_rel = 0.0
+    mc_peers = pr.get("most_correlated") or []
+    if mc_peers and last_rows is not None:
+        w_sum, r_sum = 0.0, 0.0
+        for item in mc_peers:
+            psym, pcorr = item["symbol"], max(0.0, float(item["corr"]))
+            if psym in last_rows.index and pcorr > 0:
+                pr20 = last_rows.loc[psym].get("Rel_Ret_20", 0.0)
+                if not np.isnan(pr20):
+                    r_sum += pcorr * float(pr20) * 100.0
+                    w_sum += pcorr
+        if w_sum > 0:
+            peer_rel = round(r_sum / w_sum, 2)
     regime = int(row.get("Regime", 1)) if not np.isnan(row.get("Regime", np.nan)) else 1
     rel20 = float(row.get("Rel_Ret_20", 0.0)) * 100
     sec_rel = float(row.get("Sec_Rel_Ret_20", 0.0)) * 100
@@ -243,6 +260,7 @@ def build_brief(symbol: str, horizon: int = 20, include_news: bool = True) -> di
         sent_count=agg.get("count", 0),
         med_ens=ub["med_ens"],
         med_dl=ub["med_dl"],
+        peer_rel=peer_rel,
     )
     gauge_pct = fused["gauge_pct"]
     signal_tier, signal_label = fused["signal_tier"], fused["signal_label"]
@@ -418,7 +436,7 @@ def build_brief(symbol: str, horizon: int = 20, include_news: bool = True) -> di
             "sentiment": {**agg, "shift_pp": round(100 * shift, 2), "status": nws.get("status"),
                           "headlines": nws.get("items", [])[:6]},
             "relation": {"regime": REGIMES[regime], "rel_ret_20": round(rel20, 2), "sector_rel_20": round(sec_rel, 2),
-                         "market_vs_200dma": round(mkt_trend, 2), **pr},
+                         "gcn_peer_rel": peer_rel, "market_vs_200dma": round(mkt_trend, 2), **pr},
             "module_votes": module_votes,
             "fused": fused,
         },
